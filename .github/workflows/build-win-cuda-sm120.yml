@@ -1,0 +1,154 @@
+name: Build audio.cpp Windows x64 CUDA (RTX 5060 Ti sm_120)
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/build-win-cuda-sm120.yml'
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: '0xShug0/audio.cpp branch, tag, or commit SHA'
+        required: false
+        default: 'main'
+        type: string
+      cuda_version:
+        description: 'CUDA Toolkit version'
+        required: false
+        default: '13.3.0'
+        type: string
+      cuda_archs:
+        description: 'CMake CUDA architectures (120 for RTX 50-series Blackwell)'
+        required: false
+        default: '120'
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-win-cuda-sm120
+  cancel-in-progress: false
+
+jobs:
+  build-windows-cuda-sm120:
+    name: Windows x64 CUDA (${{ inputs.cuda_version || '13.3.0' }}, sm_${{ inputs.cuda_archs || '120' }})
+    runs-on: windows-2022
+    timeout-minutes: 90
+    env:
+      SOURCE_REF: ${{ inputs.source_ref || 'main' }}
+      CUDA_VERSION: ${{ inputs.cuda_version || '13.3.0' }}
+      CUDA_ARCHS: ${{ inputs.cuda_archs || '120' }}
+
+    steps:
+      - name: Checkout 0xShug0/audio.cpp
+        uses: actions/checkout@v4
+        with:
+          repository: 0xShug0/audio.cpp
+          ref: ${{ env.SOURCE_REF }}
+          path: src
+          fetch-depth: 1
+
+      - name: Resolve source revision and disk space
+        id: meta
+        shell: pwsh
+        run: |
+          $sha = (git -C src rev-parse --short HEAD).Trim()
+          $cudaShort = ($env:CUDA_VERSION -replace '^(\d+\.\d+).*$', '$1')
+          $tag = "win-cuda$cudaShort-sm$($env:CUDA_ARCHS)-$sha-r$($env:GITHUB_RUN_NUMBER)"
+          "sha=$sha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "cuda_short=$cudaShort" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Source SHA: $sha | Tag: $tag"
+          Get-PSDrive -PSProvider FileSystem | Select-Object Name, @{N='FreeGB';E={[math]::Round($_.Free/1GB,2)}} | Format-Table -AutoSize
+
+      - name: Install CUDA Toolkit
+        uses: Jimver/cuda-toolkit@v0.2.36
+        with:
+          cuda: ${{ env.CUDA_VERSION }}
+          method: 'local'
+
+      - name: Configure and Build (sm_${{ env.CUDA_ARCHS }} only)
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64 >nul
+          if errorlevel 1 exit /b 1
+          cmake -S src -B build -G Ninja -DCMAKE_BUILD_TYPE=Release ^
+            -DENGINE_ENABLE_CUDA=ON -DENGINE_ENABLE_OPENMP=OFF -DGGML_OPENMP=OFF ^
+            -DENGINE_ENABLE_CUDA_GRAPHS=ON -DENGINE_ENABLE_VULKAN=OFF -DENGINE_ENABLE_METAL=OFF ^
+            -DENGINE_ENABLE_LLAMAFILE=ON -DENGINE_ENABLE_NATIVE_CPU=OFF -DENGINE_BUILD_TESTS=OFF ^
+            -DENGINE_ENABLE_CPU_ALL_VARIANTS=ON ^
+            "-DCMAKE_CUDA_ARCHITECTURES=%CUDA_ARCHS%" ^
+            -DAUDIOCPP_VERSION=sm%CUDA_ARCHS%-${{ steps.meta.outputs.sha }} ^
+            -DAUDIOCPP_DEPLOYMENT_BUILD=ON -DAUDIOCPP_BUILD_NATIVE_MODEL_MANAGER=ON ^
+            -DCUDAToolkit_ROOT="%CUDA_PATH%"
+          if errorlevel 1 exit /b 1
+          cmake --build build --config Release -j %NUMBER_OF_PROCESSORS% --target audiocpp_cli audiocpp_server
+          if errorlevel 1 exit /b 1
+
+      - name: Bundle CUDA runtime DLLs
+        shell: pwsh
+        run: |
+          $dst = "build\cudart"
+          New-Item -ItemType Directory -Force -Path $dst | Out-Null
+          $dlls = "cudart64_*.dll", "cublas64_*.dll", "cublasLt64_*.dll", "cufft64_*.dll"
+          robocopy "$env:CUDA_PATH\bin" $dst $dlls
+          robocopy "$env:CUDA_PATH\lib" $dst $dlls
+          robocopy "$env:CUDA_PATH\bin\x64" $dst $dlls
+          if (-not (Get-ChildItem -Path $dst -Filter 'cudart64_*.dll' -ErrorAction SilentlyContinue)) {
+            Write-Error "CUDA runtime DLLs were not found under $env:CUDA_PATH"
+            exit 1
+          }
+          Get-ChildItem $dst | Select-Object Name, @{N='MB';E={[math]::Round($_.Length/1MB,2)}} | Format-Table -AutoSize
+          exit 0
+
+      - name: Bundle VC runtime and stage package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $binDir = "build\bin"
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -property installationPath
+          $redist = Get-ChildItem "$vs\VC\Redist\MSVC" -Directory |
+            Sort-Object { try { [version]$_.Name } catch { [version]'0.0' } } -Descending |
+            Select-Object -First 1
+          $dir = Join-Path $redist.FullName 'x64\Microsoft.VC143.CRT'
+          if (Test-Path $dir) {
+            Get-ChildItem "$dir\*.dll" | Where-Object {
+              $_.Name -match '^(vcruntime140|msvcp140)'
+            } | Copy-Item -Destination $binDir -Force
+          }
+          Copy-Item "src\LICENSE" $binDir -Force -ErrorAction SilentlyContinue
+          Copy-Item -Recurse "src\model_specs" (Join-Path $binDir "model_specs") -Force -ErrorAction SilentlyContinue
+
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $cudaShort = "${{ steps.meta.outputs.cuda_short }}"
+          $binZip = "dist\audiocpp-win-x64-cuda$cudaShort-sm$($env:CUDA_ARCHS).zip"
+          $rtZip = "dist\cudart-win-x64-cuda$cudaShort.zip"
+          7z a -tzip -mx=5 $binZip ".\build\bin\*"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          7z a -tzip -mx=5 $rtZip ".\build\cudart\*"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem dist | Select-Object Name, @{N='MB';E={[math]::Round($_.Length/1MB,2)}} | Format-Table -AutoSize
+
+      - name: Upload Actions Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.meta.outputs.tag }}
+          path: dist/*.zip
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $sha = "${{ steps.meta.outputs.sha }}"
+          $notes = "Automated Windows x64 CUDA build of 0xShug0/audio.cpp ($sha) for CUDA $env:CUDA_VERSION / sm_$env:CUDA_ARCHS (includes Qwen-Audio-Jev Tiny support)."
+          gh release create $tag dist/*.zip `
+            --repo "${{ github.repository }}" `
+            --target main `
+            --title "audio.cpp $tag" `
+            --notes $notes
