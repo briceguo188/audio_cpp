@@ -23,6 +23,11 @@ on:
         required: false
         default: '120'
         type: string
+      models:
+        description: 'Comma-separated AUDIOCPP_MODELS list'
+        required: false
+        default: 'qwen_audio_jev'
+        type: string
 
 permissions:
   contents: write
@@ -33,13 +38,14 @@ concurrency:
 
 jobs:
   build-windows-cuda-sm120:
-    name: Windows x64 CUDA (${{ inputs.cuda_version || '13.3.0' }}, sm_${{ inputs.cuda_archs || '120' }})
+    name: Windows x64 CUDA (${{ inputs.cuda_version || '13.3.0' }}, sm_${{ inputs.cuda_archs || '120' }}, jev)
     runs-on: windows-2022
     timeout-minutes: 90
     env:
       SOURCE_REF: ${{ inputs.source_ref || 'main' }}
       CUDA_VERSION: ${{ inputs.cuda_version || '13.3.0' }}
       CUDA_ARCHS: ${{ inputs.cuda_archs || '120' }}
+      AUDIOCPP_MODELS_LIST: ${{ inputs.models || 'qwen_audio_jev' }}
 
     steps:
       - name: Checkout 0xShug0/audio.cpp
@@ -56,11 +62,11 @@ jobs:
         run: |
           $sha = (git -C src rev-parse --short HEAD).Trim()
           $cudaShort = ($env:CUDA_VERSION -replace '^(\d+\.\d+).*$', '$1')
-          $tag = "win-cuda$cudaShort-sm$($env:CUDA_ARCHS)-$sha-r$($env:GITHUB_RUN_NUMBER)"
+          $tag = "win-cuda$cudaShort-sm$($env:CUDA_ARCHS)-jev-$sha-r$($env:GITHUB_RUN_NUMBER)"
           "sha=$sha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "cuda_short=$cudaShort" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          Write-Host "Source SHA: $sha | Tag: $tag"
+          Write-Host "Source SHA: $sha | Tag: $tag | Models: $env:AUDIOCPP_MODELS_LIST"
           Get-PSDrive -PSProvider FileSystem | Select-Object Name, @{N='FreeGB';E={[math]::Round($_.Free/1GB,2)}} | Format-Table -AutoSize
 
       - name: Install CUDA Toolkit
@@ -69,23 +75,49 @@ jobs:
           cuda: ${{ env.CUDA_VERSION }}
           method: 'local'
 
-      - name: Configure and Build (sm_${{ env.CUDA_ARCHS }} only)
-        shell: cmd
+      - name: Configure and Build (qwen_audio_jev + sm_${{ env.CUDA_ARCHS }})
+        shell: pwsh
         run: |
-          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64 >nul
-          if errorlevel 1 exit /b 1
-          cmake -S src -B build -G Ninja -DCMAKE_BUILD_TYPE=Release ^
-            -DENGINE_ENABLE_CUDA=ON -DENGINE_ENABLE_OPENMP=OFF -DGGML_OPENMP=OFF ^
-            -DENGINE_ENABLE_CUDA_GRAPHS=ON -DENGINE_ENABLE_VULKAN=OFF -DENGINE_ENABLE_METAL=OFF ^
-            -DENGINE_ENABLE_LLAMAFILE=ON -DENGINE_ENABLE_NATIVE_CPU=OFF -DENGINE_BUILD_TESTS=OFF ^
-            -DENGINE_ENABLE_CPU_ALL_VARIANTS=ON ^
-            "-DCMAKE_CUDA_ARCHITECTURES=%CUDA_ARCHS%" ^
-            -DAUDIOCPP_VERSION=sm%CUDA_ARCHS%-${{ steps.meta.outputs.sha }} ^
-            -DAUDIOCPP_DEPLOYMENT_BUILD=ON -DAUDIOCPP_BUILD_NATIVE_MODEL_MANAGER=ON ^
-            -DCUDAToolkit_ROOT="%CUDA_PATH%"
-          if errorlevel 1 exit /b 1
-          cmake --build build --config Release -j %NUMBER_OF_PROCESSORS% --target audiocpp_cli audiocpp_server
-          if errorlevel 1 exit /b 1
+          $ErrorActionPreference = 'Continue'
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -property installationPath
+          & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+
+          $cfgArgs = @(
+            "-S", "src", "-B", "build", "-G", "Ninja",
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DAUDIOCPP_MODEL_SET=custom",
+            "-DAUDIOCPP_MODELS=$env:AUDIOCPP_MODELS_LIST",
+            "-DENGINE_ENABLE_CUDA=ON",
+            "-DENGINE_ENABLE_OPENMP=OFF",
+            "-DGGML_OPENMP=OFF",
+            "-DENGINE_ENABLE_CUDA_GRAPHS=ON",
+            "-DENGINE_ENABLE_VULKAN=OFF",
+            "-DENGINE_ENABLE_METAL=OFF",
+            "-DENGINE_ENABLE_LLAMAFILE=ON",
+            "-DENGINE_ENABLE_NATIVE_CPU=OFF",
+            "-DENGINE_ENABLE_CPU_ALL_VARIANTS=OFF",
+            "-DENGINE_BUILD_TESTS=OFF",
+            "-DCMAKE_CUDA_ARCHITECTURES=$env:CUDA_ARCHS",
+            "-DAUDIOCPP_VERSION=sm$($env:CUDA_ARCHS)-${{ steps.meta.outputs.sha }}",
+            "-DAUDIOCPP_DEPLOYMENT_BUILD=ON",
+            "-DAUDIOCPP_BUILD_NATIVE_MODEL_MANAGER=OFF",
+            "-DCUDAToolkit_ROOT=$env:CUDA_PATH"
+          )
+
+          Write-Host "=== CMake Configure ==="
+          & cmake @cfgArgs 2>&1 | Tee-Object -FilePath build_output.log
+          $rc = $LASTEXITCODE
+          if ($rc -eq 0) {
+            Write-Host "=== CMake Build ==="
+            & cmake --build build --config Release -j $env:NUMBER_OF_PROCESSORS --target audiocpp_cli audiocpp_server 2>&1 | Tee-Object -FilePath build_output.log -Append
+            $rc = $LASTEXITCODE
+          }
+          if ($rc -ne 0) {
+            $tail = (Get-Content build_output.log -Tail 35) -join "%0A"
+            Write-Host "::error title=Build failed (exit $rc)::$tail"
+            exit $rc
+          }
 
       - name: Bundle CUDA runtime DLLs
         shell: pwsh
@@ -93,15 +125,15 @@ jobs:
           $dst = "build\cudart"
           New-Item -ItemType Directory -Force -Path $dst | Out-Null
           $dlls = "cudart64_*.dll", "cublas64_*.dll", "cublasLt64_*.dll", "cufft64_*.dll"
-          robocopy "$env:CUDA_PATH\bin" $dst $dlls
-          robocopy "$env:CUDA_PATH\lib" $dst $dlls
-          robocopy "$env:CUDA_PATH\bin\x64" $dst $dlls
+          robocopy "$env:CUDA_PATH\bin" $dst $dlls | Out-Null
+          robocopy "$env:CUDA_PATH\lib" $dst $dlls | Out-Null
+          robocopy "$env:CUDA_PATH\bin\x64" $dst $dlls | Out-Null
+          $LASTEXITCODE = 0
           if (-not (Get-ChildItem -Path $dst -Filter 'cudart64_*.dll' -ErrorAction SilentlyContinue)) {
             Write-Error "CUDA runtime DLLs were not found under $env:CUDA_PATH"
             exit 1
           }
           Get-ChildItem $dst | Select-Object Name, @{N='MB';E={[math]::Round($_.Length/1MB,2)}} | Format-Table -AutoSize
-          exit 0
 
       - name: Bundle VC runtime and stage package
         shell: pwsh
@@ -124,7 +156,7 @@ jobs:
 
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           $cudaShort = "${{ steps.meta.outputs.cuda_short }}"
-          $binZip = "dist\audiocpp-win-x64-cuda$cudaShort-sm$($env:CUDA_ARCHS).zip"
+          $binZip = "dist\audiocpp-win-x64-cuda$cudaShort-sm$($env:CUDA_ARCHS)-jev.zip"
           $rtZip = "dist\cudart-win-x64-cuda$cudaShort.zip"
           7z a -tzip -mx=5 $binZip ".\build\bin\*"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -146,7 +178,7 @@ jobs:
         run: |
           $tag = "${{ steps.meta.outputs.tag }}"
           $sha = "${{ steps.meta.outputs.sha }}"
-          $notes = "Automated Windows x64 CUDA build of 0xShug0/audio.cpp ($sha) for CUDA $env:CUDA_VERSION / sm_$env:CUDA_ARCHS (includes Qwen-Audio-Jev Tiny support)."
+          $notes = "Automated Windows x64 CUDA build of 0xShug0/audio.cpp ($sha) for CUDA $env:CUDA_VERSION / sm_$env:CUDA_ARCHS (models: $env:AUDIOCPP_MODELS_LIST)."
           gh release create $tag dist/*.zip `
             --repo "${{ github.repository }}" `
             --target main `
